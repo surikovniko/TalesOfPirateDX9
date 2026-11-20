@@ -366,6 +366,29 @@ public:
 // 2。lwMeshInfo是一个class，同时拥有lwIMeshInfo的接口方式
 //    lwMesh继承（或引用接口指针）该类，在效率上不能接受
 // 
+struct lwBoneDrawBucket
+{
+    DWORD subset;
+    DWORD bone_id[LW_MAX_BONE_NUM];
+    DWORD bone_num;
+
+    void* vb_data;
+    DWORD vb_size;
+    DWORD vb_stride;
+    void* ib_data;
+    DWORD ib_size;
+
+    DWORD vertex_num;
+    DWORD primitive_num;
+    DWORD min_index;
+    DWORD start_index;
+
+    LW_HANDLE vb_id;
+    LW_HANDLE ib_id;
+    lwIVertexBuffer* svb;
+    lwIIndexBuffer* sib;
+};
+
 class lwMesh : public lwIMesh
 {
 
@@ -394,6 +417,17 @@ public:
     lwRenderStateAtomSet _rsa_0;
 
     DWORD _mt_flag;
+
+    lwBoneDrawBucket* _bone_bucket_seq;
+    DWORD _bone_bucket_num;
+    DWORD _subset_bucket_first[LW_MAX_SUBSET_NUM];
+    DWORD _subset_bucket_num[LW_MAX_SUBSET_NUM];
+
+    void _ClearSubsetBucketRange();
+    void _DestroyBoneBuckets();
+    LW_RESULT _BuildBoneBuckets(const lwMeshInfo* info);
+    LW_RESULT _LoadBoneBucketVideoMemory();
+    void _UnloadBoneBucketVideoMemory();
 
 public:
     lwMesh( lwIResourceMgr* res_mgr );
@@ -433,6 +467,21 @@ public:
     LW_RESULT BeginSet();
     LW_RESULT EndSet();
     LW_RESULT DrawSubset( DWORD subset );
+    LW_RESULT DrawBoneBucket(const lwBoneDrawBucket* bucket);
+    LW_RESULT BindStream();
+    BOOL HasBoneBuckets() const { return _bone_bucket_num > 0; }
+    DWORD GetSubsetBoneBucketNum(DWORD subset) const
+    {
+        if(subset >= LW_MAX_SUBSET_NUM)
+            return 0;
+        return _subset_bucket_num[subset];
+    }
+    const lwBoneDrawBucket* GetSubsetBoneBucket(DWORD subset, DWORD index) const
+    {
+        if(subset >= LW_MAX_SUBSET_NUM || index >= _subset_bucket_num[subset])
+            return 0;
+        return &_bone_bucket_seq[_subset_bucket_first[subset] + index];
+    }
     LW_RESULT LoseDevice();
     LW_RESULT ResetDevice();
 

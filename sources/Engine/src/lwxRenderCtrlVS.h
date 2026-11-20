@@ -33,6 +33,7 @@ enum
 };
 
 LW_RESULT lwInitUserRenderCtrlVSProc(lwIResourceMgr* mgr);
+void lwUploadBonePalette(lwIDeviceObject* dev_obj, const lwMatrix44* mat_seq, DWORD bone_num);
 
 class lwxRenderCtrlVSVertexBlend_dx8 : public lwIRenderCtrlVS
 {

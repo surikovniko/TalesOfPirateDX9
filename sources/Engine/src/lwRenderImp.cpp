@@ -7,6 +7,7 @@
 #include "lwResourceMgr.h"
 #include "lwShaderMgr.h"
 #include "lwD3D.h"
+#include "lwxRenderCtrlVS.h"
 
 LW_BEGIN
 
@@ -150,6 +151,31 @@ __ret:
     return ret;
 }
 
+static void lwFindDrawBoneCtrl(lwIAnimCtrlAgent* agent, lwIAnimCtrlObjBone** obj_bone, lwIAnimCtrlBone** skel)
+{
+    *obj_bone = 0;
+    *skel = 0;
+    if(agent == 0)
+        return;
+
+    DWORD animobj_num = agent->GetAnimCtrlObjNum();
+    for(DWORD i = 0; i < animobj_num; i++)
+    {
+        lwIAnimCtrlObj* animctrl_obj = agent->GetAnimCtrlObj(i);
+        if(animctrl_obj == 0)
+            continue;
+
+        lwAnimCtrlObjTypeInfo type_info;
+        animctrl_obj->GetTypeInfo(&type_info);
+        if(type_info.type != ANIM_CTRL_TYPE_BONE)
+            continue;
+
+        *obj_bone = (lwIAnimCtrlObjBone*)animctrl_obj;
+        *skel = (lwIAnimCtrlBone*)(*obj_bone)->GetAnimCtrl();
+        return;
+    }
+}
+
 LW_RESULT lwRenderCtrlAgent::DrawSubset(DWORD subset)
 {
     LW_RESULT ret = LW_RET_FAILED;
@@ -157,8 +183,72 @@ LW_RESULT lwRenderCtrlAgent::DrawSubset(DWORD subset)
     if(_mesh_agent == NULL)
         goto __ret;
 
-    if(LW_FAILED(_mesh_agent->DrawSubset(subset)))
-        goto __ret;
+    {
+        lwMesh* mesh = (lwMesh*)_mesh_agent->GetMesh();
+        if(mesh == 0)
+            goto __ret;
+
+        DWORD bucket_num = mesh->GetSubsetBoneBucketNum(subset);
+        if(bucket_num == 0)
+        {
+            if(mesh->HasBoneBuckets())
+            {
+                lwIAnimCtrlObjBone* obj_bone = 0;
+                lwIAnimCtrlBone* skel = 0;
+                lwFindDrawBoneCtrl(_anim_agent, &obj_bone, &skel);
+                if(LW_FAILED(mesh->BindStream()))
+                    goto __ret;
+                if(obj_bone && obj_bone->GetBoneRTMSeq())
+                {
+                    DWORD bone_num = obj_bone->GetBoneRTTMNum();
+                    if(bone_num > LW_MAX_BONE_NUM)
+                        bone_num = LW_MAX_BONE_NUM;
+                    lwUploadBonePalette(_res_mgr->GetDeviceObject(), obj_bone->GetBoneRTMSeq(), bone_num);
+                }
+            }
+
+            if(LW_FAILED(_mesh_agent->DrawSubset(subset)))
+                goto __ret;
+        }
+        else
+        {
+            lwIAnimCtrlObjBone* obj_bone = 0;
+            lwIAnimCtrlBone* skel = 0;
+            lwFindDrawBoneCtrl(_anim_agent, &obj_bone, &skel);
+
+            const lwMatrix44* skel_mat = (skel != 0) ? skel->GetBoneRTMSeq() : 0;
+            DWORD skel_num = (skel != 0) ? skel->GetBoneNum() : 0;
+            lwIDeviceObject* dev_obj = _res_mgr->GetDeviceObject();
+
+            for(DWORD i = 0; i < bucket_num; i++)
+            {
+                const lwBoneDrawBucket* bucket = mesh->GetSubsetBoneBucket(subset, i);
+                if(bucket == 0)
+                    continue;
+
+                lwMatrix44 local[LW_MAX_BONE_NUM];
+                DWORD bone_num = bucket->bone_num;
+                if(bone_num > LW_MAX_BONE_NUM)
+                    bone_num = LW_MAX_BONE_NUM;
+
+                for(DWORD b = 0; b < bone_num; b++)
+                {
+                    DWORD bone_id = bucket->bone_id[b];
+                    if(skel_mat && bone_id < skel_num)
+                        local[b] = skel_mat[bone_id];
+                    else
+                        lwMatrix44Identity(&local[b]);
+                }
+
+                lwUploadBonePalette(dev_obj, local, bone_num);
+                if(LW_FAILED(mesh->DrawBoneBucket(bucket)))
+                    goto __ret;
+            }
+
+            if(LW_FAILED(mesh->BindStream()))
+                goto __ret;
+        }
+    }
 
     ret = LW_RET_OK;
 __ret:

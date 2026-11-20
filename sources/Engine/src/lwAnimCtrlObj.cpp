@@ -299,7 +299,11 @@ LW_RESULT lwAnimCtrlObjBone::UpdateObject(lwIAnimCtrlObjBone* ctrl_obj, lwIMesh*
 
                 for (DWORD i = 0; i < mesh_info->bone_index_num; i++)
                 {
-                    o_ctrl_obj->_bone_rtm_seq[i] = bone_rtm[mesh_info->bone_index_seq[i]];
+                    DWORD bone_id = mesh_info->bone_index_seq[i];
+                    if(bone_id < bone_num)
+                        o_ctrl_obj->_bone_rtm_seq[i] = bone_rtm[bone_id];
+                    else
+                        lwMatrix44Identity(&o_ctrl_obj->_bone_rtm_seq[i]);
                 }
             }
         }

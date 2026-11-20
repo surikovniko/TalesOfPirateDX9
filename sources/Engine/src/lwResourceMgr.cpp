@@ -1129,18 +1129,20 @@ __ret:
 lwMesh::lwMesh(lwIResourceMgr* res_mgr)
 : _res_mgr(res_mgr), _state(RES_STATE_INVALID), _reg_id(LW_INVALID_INDEX),
   _vb_id(LW_INVALID_INDEX), _ib_id(LW_INVALID_INDEX), _stream_type(STREAM_STATIC),
-  _svb(0), _sib(0)
+  _svb(0), _sib(0), _bone_bucket_seq(0), _bone_bucket_num(0)
 {
     _mt_flag = 0;
     _colorkey = 0;
 
     lwMeshDataInfo_Construct(&_data_info);
+    _ClearSubsetBucketRange();
 
     _mesh_info_ptr = &_mesh_info;
 }
 
 lwMesh::~lwMesh()
 {
+    _DestroyBoneBuckets();
     lwMeshDataInfo_Destruct(&_data_info);
 }
 
@@ -1162,6 +1164,530 @@ LW_RESULT lwMesh::SetResFile(const lwResFileMesh* info)
     return LW_RET_OK;
 }
 
+void lwMesh::_ClearSubsetBucketRange()
+{
+    for(DWORD i = 0; i < LW_MAX_SUBSET_NUM; i++)
+    {
+        _subset_bucket_first[i] = 0;
+        _subset_bucket_num[i] = 0;
+    }
+}
+
+void lwMesh::_UnloadBoneBucketVideoMemory()
+{
+    if(_bone_bucket_seq == 0)
+        return;
+
+    lwIStaticStreamMgr* ssm = _res_mgr->GetStaticStreamMgr();
+    lwILockableStreamMgr* lsm = _res_mgr->GetLockableStreamMgr();
+
+    for(DWORD i = 0; i < _bone_bucket_num; i++)
+    {
+        lwBoneDrawBucket* bucket = &_bone_bucket_seq[i];
+        LW_SAFE_RELEASE(bucket->svb);
+        LW_SAFE_RELEASE(bucket->sib);
+
+        if(bucket->vb_id != LW_INVALID_INDEX)
+        {
+            if(_stream_type == STREAM_STATIC && ssm)
+                ssm->UnregisterVertexBuffer(bucket->vb_id);
+            else if(_stream_type == STREAM_LOCKABLE && lsm)
+                lsm->UnregisterVertexBuffer(bucket->vb_id);
+            bucket->vb_id = LW_INVALID_INDEX;
+        }
+
+        if(bucket->ib_id != LW_INVALID_INDEX)
+        {
+            if(_stream_type == STREAM_STATIC && ssm)
+                ssm->UnregisterIndexBuffer(bucket->ib_id);
+            else if(_stream_type == STREAM_LOCKABLE && lsm)
+                lsm->UnregisterIndexBuffer(bucket->ib_id);
+            bucket->ib_id = LW_INVALID_INDEX;
+        }
+    }
+}
+
+void lwMesh::_DestroyBoneBuckets()
+{
+    _UnloadBoneBucketVideoMemory();
+
+    if(_bone_bucket_seq)
+    {
+        for(DWORD i = 0; i < _bone_bucket_num; i++)
+        {
+            LW_IF_DELETE_A(_bone_bucket_seq[i].vb_data);
+            LW_IF_DELETE_A(_bone_bucket_seq[i].ib_data);
+        }
+        LW_DELETE_A(_bone_bucket_seq);
+        _bone_bucket_seq = 0;
+    }
+
+    _bone_bucket_num = 0;
+    _ClearSubsetBucketRange();
+}
+
+static BOOL lwBucketCanHold(const DWORD* bone_id, DWORD bone_num, const DWORD* add, DWORD add_num)
+{
+    DWORD tmp[LW_MAX_BONE_NUM];
+    DWORD n = bone_num;
+    if(n > LW_MAX_BONE_NUM)
+        return FALSE;
+
+    memcpy(tmp, bone_id, sizeof(DWORD) * n);
+    for(DWORD i = 0; i < add_num; i++)
+    {
+        DWORD k;
+        for(k = 0; k < n; k++)
+        {
+            if(tmp[k] == add[i])
+                break;
+        }
+        if(k == n)
+        {
+            if(n >= LW_MAX_BONE_NUM)
+                return FALSE;
+            tmp[n++] = add[i];
+        }
+    }
+    return TRUE;
+}
+
+static void lwBucketMerge(DWORD* bone_id, DWORD* bone_num, const DWORD* add, DWORD add_num)
+{
+    DWORD n = *bone_num;
+    for(DWORD i = 0; i < add_num; i++)
+    {
+        DWORD k;
+        for(k = 0; k < n; k++)
+        {
+            if(bone_id[k] == add[i])
+                break;
+        }
+        if(k == n && n < LW_MAX_BONE_NUM)
+            bone_id[n++] = add[i];
+    }
+    *bone_num = n;
+}
+
+static void lwCollectVertexBones(const lwMeshInfo* info, DWORD vert, DWORD* bones, DWORD* bone_num)
+{
+    if(info->blend_seq == 0 || vert >= info->vertex_num)
+        return;
+
+    const lwBlendInfo* blend = &info->blend_seq[vert];
+    for(int i = 0; i < LW_MAX_BLENDWEIGHT_NUM; i++)
+    {
+        if(blend->weight[i] <= 0.0f)
+            continue;
+
+        BYTE slot = blend->index[i];
+        if(slot >= info->bone_index_num || info->bone_index_seq == 0)
+            continue;
+
+        DWORD skel = info->bone_index_seq[slot];
+        if(skel >= LW_MAX_SKELETON_BONE_NUM)
+            continue;
+
+        DWORD n = *bone_num;
+        DWORD k;
+        for(k = 0; k < n; k++)
+        {
+            if(bones[k] == skel)
+                break;
+        }
+        if(k == n && n < LW_MAX_SKELETON_BONE_NUM)
+            bones[(*bone_num)++] = skel;
+    }
+}
+
+static void lwCopyBucketVertex(lwMeshInfo* dst, DWORD di, const lwMeshInfo* src, DWORD si, const DWORD* bone_id, DWORD bone_num)
+{
+    dst->vertex_seq[di] = src->vertex_seq[si];
+    if(dst->normal_seq && src->normal_seq)
+        dst->normal_seq[di] = src->normal_seq[si];
+    if(dst->texcoord0_seq && src->texcoord0_seq)
+        dst->texcoord0_seq[di] = src->texcoord0_seq[si];
+    if(dst->texcoord1_seq && src->texcoord1_seq)
+        dst->texcoord1_seq[di] = src->texcoord1_seq[si];
+    if(dst->texcoord2_seq && src->texcoord2_seq)
+        dst->texcoord2_seq[di] = src->texcoord2_seq[si];
+    if(dst->texcoord3_seq && src->texcoord3_seq)
+        dst->texcoord3_seq[di] = src->texcoord3_seq[si];
+    if(dst->vercol_seq && src->vercol_seq)
+        dst->vercol_seq[di] = src->vercol_seq[si];
+
+    if(dst->blend_seq == 0 || src->blend_seq == 0)
+        return;
+
+    lwBlendInfo blend = src->blend_seq[si];
+    for(int i = 0; i < LW_MAX_BLENDWEIGHT_NUM; i++)
+    {
+        BYTE local = 0;
+        BYTE slot = blend.index[i];
+        if(slot < src->bone_index_num && src->bone_index_seq)
+        {
+            DWORD skel = src->bone_index_seq[slot];
+            for(DWORD n = 0; n < bone_num; n++)
+            {
+                if(bone_id[n] == skel)
+                {
+                    local = (BYTE)n;
+                    break;
+                }
+            }
+        }
+        blend.index[i] = local;
+    }
+    dst->blend_seq[di] = blend;
+}
+
+static LW_RESULT lwEmitBoneBucket(std::vector<lwBoneDrawBucket>* out, const lwMeshInfo* info, DWORD subset,
+    const DWORD* bone_id, DWORD bone_num, const std::vector<int>* remap, const std::vector<DWORD>* order, const std::vector<DWORD>* chunk)
+{
+    if(chunk->empty() || order->empty())
+        return LW_RET_OK;
+
+    DWORD vert_num = (DWORD)order->size();
+    DWORD index_num = (DWORD)chunk->size();
+
+    lwMeshInfo tmp;
+    tmp.fvf = info->fvf;
+    tmp.pt_type = info->pt_type;
+    tmp.vertex_num = vert_num;
+    tmp.index_num = index_num;
+    tmp.vertex_seq = LW_NEW(lwVector3[vert_num]);
+    if(info->fvf & D3DFVF_NORMAL)
+        tmp.normal_seq = LW_NEW(lwVector3[vert_num]);
+    if(info->fvf & D3DFVF_TEX1)
+        tmp.texcoord0_seq = LW_NEW(lwVector2[vert_num]);
+    else if(info->fvf & D3DFVF_TEX2)
+    {
+        tmp.texcoord0_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord1_seq = LW_NEW(lwVector2[vert_num]);
+    }
+    else if(info->fvf & D3DFVF_TEX3)
+    {
+        tmp.texcoord0_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord1_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord2_seq = LW_NEW(lwVector2[vert_num]);
+    }
+    else if(info->fvf & D3DFVF_TEX4)
+    {
+        tmp.texcoord0_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord1_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord2_seq = LW_NEW(lwVector2[vert_num]);
+        tmp.texcoord3_seq = LW_NEW(lwVector2[vert_num]);
+    }
+    if(info->fvf & D3DFVF_DIFFUSE)
+        tmp.vercol_seq = LW_NEW(DWORD[vert_num]);
+    if(info->blend_seq)
+        tmp.blend_seq = LW_NEW(lwBlendInfo[vert_num]);
+    tmp.index_seq = LW_NEW(DWORD[index_num]);
+
+    for(DWORD i = 0; i < vert_num; i++)
+        lwCopyBucketVertex(&tmp, i, info, (*order)[i], bone_id, bone_num);
+
+    for(DWORD i = 0; i < index_num; i++)
+    {
+        DWORD src = (*chunk)[i];
+        tmp.index_seq[i] = (DWORD)(*remap)[src];
+    }
+
+    lwMeshDataInfo data;
+    lwMeshDataInfo_Construct(&data);
+    if(LW_FAILED(lwLoadMeshDataInfo(&data, &tmp)))
+        return LW_RET_FAILED;
+
+    lwBoneDrawBucket bucket;
+    memset(&bucket, 0, sizeof(bucket));
+    bucket.subset = subset;
+    bucket.bone_num = bone_num;
+    memcpy(bucket.bone_id, bone_id, sizeof(DWORD) * bone_num);
+    bucket.vb_data = data.vb_data;
+    bucket.vb_size = data.vb_size;
+    bucket.vb_stride = data.vb_stride;
+    bucket.ib_data = data.ib_data;
+    bucket.ib_size = data.ib_size;
+    bucket.vertex_num = vert_num;
+    bucket.primitive_num = index_num / 3;
+    bucket.min_index = 0;
+    bucket.start_index = 0;
+    bucket.vb_id = LW_INVALID_INDEX;
+    bucket.ib_id = LW_INVALID_INDEX;
+    out->push_back(bucket);
+    return LW_RET_OK;
+}
+
+static LW_RESULT lwEmitWorkBucket(std::vector<lwBoneDrawBucket>* out, const lwMeshInfo* info, DWORD subset,
+    const DWORD* bone_id, DWORD bone_num, const std::vector<DWORD>* src_index)
+{
+    if(src_index->empty() || info->vertex_num == 0)
+        return LW_RET_OK;
+
+    DWORD use_bone_num = bone_num;
+    DWORD use_bone_id[LW_MAX_BONE_NUM];
+    memset(use_bone_id, 0, sizeof(use_bone_id));
+    if(use_bone_num == 0)
+        use_bone_num = 1;
+    else
+        memcpy(use_bone_id, bone_id, sizeof(DWORD) * bone_num);
+
+    std::vector<int> remap(info->vertex_num, -1);
+    std::vector<DWORD> touched;
+    std::vector<DWORD> order;
+    std::vector<DWORD> chunk;
+    touched.reserve(256);
+    order.reserve(256);
+    chunk.reserve(src_index->size());
+
+    DWORD index_count = (DWORD)src_index->size();
+    for(DWORD base = 0; base + 2 < index_count; base += 3)
+    {
+        DWORD s[3];
+        s[0] = (*src_index)[base];
+        s[1] = (*src_index)[base + 1];
+        s[2] = (*src_index)[base + 2];
+
+        if(s[0] >= info->vertex_num || s[1] >= info->vertex_num || s[2] >= info->vertex_num)
+            continue;
+
+        DWORD neu = 0;
+        for(int k = 0; k < 3; k++)
+        {
+            if(remap[s[k]] < 0)
+                neu += 1;
+        }
+
+        if(!order.empty() && order.size() + neu > 65535)
+        {
+            if(LW_FAILED(lwEmitBoneBucket(out, info, subset, use_bone_id, use_bone_num, &remap, &order, &chunk)))
+                return LW_RET_FAILED;
+            for(size_t t = 0; t < touched.size(); t++)
+                remap[touched[t]] = -1;
+            touched.clear();
+            order.clear();
+            chunk.clear();
+        }
+
+        for(int k = 0; k < 3; k++)
+        {
+            if(remap[s[k]] < 0)
+            {
+                remap[s[k]] = (int)order.size();
+                order.push_back(s[k]);
+                touched.push_back(s[k]);
+            }
+            chunk.push_back(s[k]);
+        }
+    }
+
+    return lwEmitBoneBucket(out, info, subset, use_bone_id, use_bone_num, &remap, &order, &chunk);
+}
+
+LW_RESULT lwMesh::_BuildBoneBuckets(const lwMeshInfo* info)
+{
+    _DestroyBoneBuckets();
+
+    if(info == 0 || info->bone_index_num <= LW_MAX_BONE_NUM)
+        return LW_RET_OK;
+    if(info->pt_type != D3DPT_TRIANGLELIST || info->index_seq == 0 || info->subset_seq == 0)
+        return LW_RET_OK;
+    if(info->blend_seq == 0 || info->bone_index_seq == 0)
+        return LW_RET_OK;
+
+    std::vector<lwBoneDrawBucket> built;
+    DWORD subset_num = info->subset_num;
+    if(subset_num > LW_MAX_SUBSET_NUM)
+        subset_num = LW_MAX_SUBSET_NUM;
+
+    for(DWORD s = 0; s < subset_num; s++)
+    {
+        const lwSubsetInfo* subset = &info->subset_seq[s];
+        if(subset->primitive_num == 0)
+            continue;
+        if(subset->start_index >= info->index_num)
+            continue;
+
+        DWORD max_index = subset->start_index + subset->primitive_num * 3;
+        if(max_index > info->index_num)
+            max_index = info->index_num;
+        DWORD tri_num = (max_index - subset->start_index) / 3;
+        if(tri_num == 0)
+            continue;
+
+        BYTE seen[LW_MAX_SKELETON_BONE_NUM];
+        memset(seen, 0, sizeof(seen));
+        DWORD unique = 0;
+        BOOL high_slot = FALSE;
+
+        for(DWORD t = 0; t < tri_num; t++)
+        {
+            DWORD base = subset->start_index + t * 3;
+            for(int k = 0; k < 3; k++)
+            {
+                DWORD vert = info->index_seq[base + k];
+                if(vert >= info->vertex_num)
+                    continue;
+                const lwBlendInfo* blend = &info->blend_seq[vert];
+                for(int w = 0; w < LW_MAX_BLENDWEIGHT_NUM; w++)
+                {
+                    if(blend->weight[w] <= 0.0f)
+                        continue;
+                    BYTE slot = blend->index[w];
+                    if(slot >= LW_MAX_BONE_NUM)
+                        high_slot = TRUE;
+                    if(slot >= info->bone_index_num)
+                        continue;
+                    DWORD skel = info->bone_index_seq[slot];
+                    if(skel >= LW_MAX_SKELETON_BONE_NUM)
+                        continue;
+                    if(seen[skel] == 0)
+                    {
+                        seen[skel] = 1;
+                        unique += 1;
+                    }
+                }
+            }
+        }
+
+        if(!high_slot && unique <= LW_MAX_BONE_NUM)
+            continue;
+
+        struct lwWorkBucket
+        {
+            DWORD bone_id[LW_MAX_BONE_NUM];
+            DWORD bone_num;
+            std::vector<DWORD> src_index;
+        };
+        std::vector<lwWorkBucket> work;
+
+        for(DWORD t = 0; t < tri_num; t++)
+        {
+            DWORD base = subset->start_index + t * 3;
+            DWORD tri_bone[LW_MAX_BLENDWEIGHT_NUM * 3];
+            DWORD tri_bone_num = 0;
+            DWORD src[3];
+            src[0] = info->index_seq[base];
+            src[1] = info->index_seq[base + 1];
+            src[2] = info->index_seq[base + 2];
+            for(int k = 0; k < 3; k++)
+                lwCollectVertexBones(info, src[k], tri_bone, &tri_bone_num);
+
+            DWORD found = LW_INVALID_INDEX;
+            for(DWORD b = 0; b < work.size(); b++)
+            {
+                if(lwBucketCanHold(work[b].bone_id, work[b].bone_num, tri_bone, tri_bone_num))
+                {
+                    found = b;
+                    break;
+                }
+            }
+            if(found == LW_INVALID_INDEX)
+            {
+                lwWorkBucket created;
+                memset(created.bone_id, 0, sizeof(created.bone_id));
+                created.bone_num = 0;
+                work.push_back(created);
+                found = (DWORD)work.size() - 1;
+            }
+
+            lwBucketMerge(work[found].bone_id, &work[found].bone_num, tri_bone, tri_bone_num);
+            work[found].src_index.push_back(src[0]);
+            work[found].src_index.push_back(src[1]);
+            work[found].src_index.push_back(src[2]);
+        }
+
+        _subset_bucket_first[s] = (DWORD)built.size();
+        for(DWORD b = 0; b < work.size(); b++)
+        {
+            if(LW_FAILED(lwEmitWorkBucket(&built, info, s, work[b].bone_id, work[b].bone_num, &work[b].src_index)))
+            {
+                for(size_t i = 0; i < built.size(); i++)
+                {
+                    LW_IF_DELETE_A(built[i].vb_data);
+                    LW_IF_DELETE_A(built[i].ib_data);
+                }
+                _ClearSubsetBucketRange();
+                return LW_RET_FAILED;
+            }
+        }
+        _subset_bucket_num[s] = (DWORD)built.size() - _subset_bucket_first[s];
+    }
+
+    if(built.empty())
+        return LW_RET_OK;
+
+    _bone_bucket_num = (DWORD)built.size();
+    _bone_bucket_seq = LW_NEW(lwBoneDrawBucket[_bone_bucket_num]);
+    for(DWORD i = 0; i < _bone_bucket_num; i++)
+        _bone_bucket_seq[i] = built[i];
+
+    return LW_RET_OK;
+}
+
+LW_RESULT lwMesh::_LoadBoneBucketVideoMemory()
+{
+    if(_bone_bucket_num == 0)
+        return LW_RET_OK;
+
+    lwIDeviceObject* dev_obj = _res_mgr->GetDeviceObject();
+    lwIStaticStreamMgr* ssm = _res_mgr->GetStaticStreamMgr();
+    lwILockableStreamMgr* lsm = _res_mgr->GetLockableStreamMgr();
+
+    for(DWORD i = 0; i < _bone_bucket_num; i++)
+    {
+        lwBoneDrawBucket* bucket = &_bone_bucket_seq[i];
+        if(bucket->vb_data == 0 || bucket->vb_size == 0)
+            continue;
+
+        switch(_stream_type)
+        {
+        case STREAM_GENERIC:
+            if(LW_FAILED(dev_obj->CreateVertexBuffer(&bucket->svb)))
+                goto __ret;
+            if(LW_FAILED(bucket->svb->Create(bucket->vb_size, 0, _mesh_info_ptr->fvf, D3DPOOL_DEFAULT, bucket->vb_stride, NULL)))
+                goto __ret;
+            if(LW_FAILED(bucket->svb->LoadData(bucket->vb_data, bucket->vb_size, 0, 0)))
+                goto __ret;
+            if(bucket->ib_size > 0)
+            {
+                if(LW_FAILED(dev_obj->CreateIndexBuffer(&bucket->sib)))
+                    goto __ret;
+                if(LW_FAILED(bucket->sib->Create(bucket->ib_size, 0, D3DFMT_INDEX16, D3DPOOL_DEFAULT, NULL)))
+                    goto __ret;
+                if(LW_FAILED(bucket->sib->LoadData(bucket->ib_data, bucket->ib_size, 0, 0)))
+                    goto __ret;
+            }
+            break;
+        case STREAM_STATIC:
+            if(LW_FAILED(ssm->RegisterVertexBuffer(&bucket->vb_id, bucket->vb_data, bucket->vb_size, bucket->vb_stride)))
+                goto __ret;
+            if(bucket->ib_size > 0)
+            {
+                if(LW_FAILED(ssm->RegisterIndexBuffer(&bucket->ib_id, bucket->ib_data, bucket->ib_size, sizeof(WORD))))
+                    goto __ret;
+            }
+            break;
+        case STREAM_LOCKABLE:
+            if(LW_FAILED(lsm->RegisterVertexBuffer(&bucket->vb_id, bucket->vb_data, bucket->vb_size, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, _mesh_info_ptr->fvf)))
+                goto __ret;
+            if(bucket->ib_size > 0)
+            {
+                if(LW_FAILED(lsm->RegisterIndexBuffer(&bucket->ib_id, bucket->ib_data, bucket->ib_size, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16)))
+                    goto __ret;
+            }
+            break;
+        default:
+            goto __ret;
+        }
+    }
+
+    return LW_RET_OK;
+__ret:
+    _UnloadBoneBucketVideoMemory();
+    return LW_RET_FAILED;
+}
+
 LW_RESULT lwMesh::LoadSystemMemory(const lwMeshInfo* info)
 {
     LW_RESULT ret = LW_RET_FAILED;
@@ -1179,6 +1705,9 @@ LW_RESULT lwMesh::LoadSystemMemory(const lwMeshInfo* info)
     lwMeshDataInfo_Construct(&_data_info);
 
     if(LW_FAILED(lwLoadMeshDataInfo(&_data_info, info)))
+        goto __ret;
+
+    if(LW_FAILED(_BuildBoneBuckets(&_mesh_info)))
         goto __ret;
 
     _rsa_0.Load(info->rs_set, LW_MESH_RS_NUM);
@@ -1205,6 +1734,9 @@ LW_RESULT lwMesh::LoadSystemMemoryMT(const lwMeshInfo* info)
     //    goto __ret;
 
     _mesh_info_ptr = const_cast<lwMeshInfo*>(info);
+
+    if(LW_FAILED(_BuildBoneBuckets(info)))
+        return LW_RET_FAILED;
 
     _rsa_0.Load(info->rs_set, LW_MESH_RS_NUM);
 
@@ -1311,6 +1843,9 @@ LW_RESULT lwMesh::LoadVideoMemory()
         LG_MSGBOX("invalid stream type called lwMesh::LoadVideoMemory");
     }
 
+    if(LW_FAILED(_LoadBoneBucketVideoMemory()))
+        goto __ret;
+
     _state |= RES_STATE_VIDEOMEMORY;
 
 __addr_ret_ok:
@@ -1387,6 +1922,8 @@ LW_RESULT lwMesh::UnloadVideoMemory()
         ret = LW_RET_OK;
         goto __ret;
     }
+
+    _UnloadBoneBucketVideoMemory();
 
     switch(_stream_type)
     {
@@ -1709,6 +2246,113 @@ __ret:
     return ret;
 }
 
+LW_RESULT lwMesh::BindStream()
+{
+    LW_RESULT ret = LW_RET_FAILED;
+
+    lwIStaticStreamMgr* ssm;
+    lwILockableStreamMgr* lsm;
+
+    if((_state & RES_STATE_VIDEOMEMORY) == 0)
+        goto __ret;
+
+    switch(_stream_type)
+    {
+    case STREAM_GENERIC:
+        if(_svb && LW_FAILED(_svb->BindDevice(0, 0)))
+            goto __ret;
+        if(_sib && LW_FAILED(_sib->BindDevice()))
+            goto __ret;
+        break;
+    case STREAM_STATIC:
+        ssm = _res_mgr->GetStaticStreamMgr();
+        if(_vb_id != LW_INVALID_INDEX)
+            ssm->BindVertexBuffer(_vb_id, 0);
+        if(_ib_id != LW_INVALID_INDEX)
+            ssm->BindIndexBuffer(_ib_id);
+        break;
+    case STREAM_LOCKABLE:
+        lsm = _res_mgr->GetLockableStreamMgr();
+        if(_vb_id != LW_INVALID_INDEX)
+            lsm->BindVertexBuffer(_vb_id, 0, 0, _data_info.vb_stride);
+        if(_ib_id != LW_INVALID_INDEX)
+            lsm->BindIndexBuffer(_ib_id, 0);
+        break;
+    default:
+        goto __ret;
+    }
+
+    ret = LW_RET_OK;
+__ret:
+    return ret;
+}
+
+LW_RESULT lwMesh::DrawBoneBucket(const lwBoneDrawBucket* bucket)
+{
+    LW_RESULT ret = LW_RET_FAILED;
+
+    if(bucket == 0 || (_state & RES_STATE_VIDEOMEMORY) == 0)
+        goto __ret;
+
+    {
+        lwIDeviceObject* dev_obj = _res_mgr->GetDeviceObject();
+        lwIStaticStreamMgr* ssm;
+        lwILockableStreamMgr* lsm;
+        DWORD start_index = 0;
+        DWORD base_vert_index = 0;
+
+        switch(_stream_type)
+        {
+        case STREAM_GENERIC:
+            if(bucket->svb == 0 || LW_FAILED(bucket->svb->BindDevice(0, 0)))
+                goto __ret;
+            if(bucket->sib && LW_FAILED(bucket->sib->BindDevice()))
+                goto __ret;
+            break;
+        case STREAM_STATIC:
+            ssm = _res_mgr->GetStaticStreamMgr();
+            if(bucket->vb_id == LW_INVALID_INDEX || LW_FAILED(ssm->BindVertexBuffer(bucket->vb_id, 0)))
+                goto __ret;
+            if(bucket->ib_id != LW_INVALID_INDEX)
+            {
+                if(LW_FAILED(ssm->BindIndexBuffer(bucket->ib_id)))
+                    goto __ret;
+#if(defined LW_USE_DX9_STREAMOFFSET)
+                base_vert_index = 0;
+#else
+                base_vert_index = ssm->GetVertexEntityOffset();
+#endif
+                start_index = ssm->GetIndexEntityOffset();
+            }
+            else
+            {
+                start_index = ssm->GetVertexEntityOffset();
+            }
+            break;
+        case STREAM_LOCKABLE:
+            lsm = _res_mgr->GetLockableStreamMgr();
+            if(bucket->vb_id == LW_INVALID_INDEX || LW_FAILED(lsm->BindVertexBuffer(bucket->vb_id, 0, 0, bucket->vb_stride)))
+                goto __ret;
+            if(bucket->ib_id != LW_INVALID_INDEX)
+            {
+                if(LW_FAILED(lsm->BindIndexBuffer(bucket->ib_id, 0)))
+                    goto __ret;
+            }
+            break;
+        default:
+            goto __ret;
+        }
+
+        if(bucket->ib_id == LW_INVALID_INDEX && bucket->sib == 0)
+            ret = dev_obj->DrawPrimitive(_mesh_info_ptr->pt_type, start_index, bucket->primitive_num);
+        else
+            ret = dev_obj->DrawIndexedPrimitive(_mesh_info_ptr->pt_type, base_vert_index, bucket->min_index, bucket->vertex_num, start_index, bucket->primitive_num);
+    }
+
+__ret:
+    return ret;
+}
+
 LW_RESULT lwMesh::LoseDevice()
 {
 #if 0
@@ -1818,7 +2462,8 @@ LW_RESULT lwMesh::ExtractMesh(lwMeshInfo* info)
     info->subset_num = _mesh_info.subset_num;
     info->bone_index_num = _mesh_info.bone_index_num;
     memcpy(info->subset_seq, _mesh_info.subset_seq, sizeof(lwSubsetInfo) * info->subset_num);
-    memcpy(info->bone_index_seq, _mesh_info.bone_index_seq, sizeof(BYTE) * info->bone_index_num);
+    if(info->bone_index_num > 0 && info->bone_index_seq && _mesh_info.bone_index_seq)
+        memcpy(info->bone_index_seq, _mesh_info.bone_index_seq, sizeof(DWORD) * info->bone_index_num);
     memcpy(&info->rs_set, _rsa_0.GetStateSeq(), sizeof(lwRenderStateAtom) * _rsa_0.GetStateNum());
     ret = LW_RET_OK;
 __ret:

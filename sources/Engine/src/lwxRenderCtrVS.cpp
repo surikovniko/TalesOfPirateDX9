@@ -2,6 +2,7 @@
 
 #include "stdafx.h"
 #include "lwxRenderCtrlVS.h"
+#include "lwResourceMgr.h"
 
 LW_BEGIN
 
@@ -15,6 +16,25 @@ lwIRenderCtrlVS* __RenderCtrlVSProcVSVertexBlend_dx9()
     return LW_NEW(lwxRenderCtrlVSVertexBlend);
 }
 #endif
+
+void lwUploadBonePalette(lwIDeviceObject* dev_obj, const lwMatrix44* mat_seq, DWORD bone_num)
+{
+    if(dev_obj == 0 || mat_seq == 0 || bone_num == 0)
+        return;
+
+    if(bone_num > LW_MAX_BONE_NUM)
+        bone_num = LW_MAX_BONE_NUM;
+
+    float buf[LW_MAX_BONE_NUM * 12];
+    for(DWORD i = 0; i < bone_num; i++)
+    {
+        lwMatrix44 transposed;
+        lwMatrix44Transpose(&transposed, &mat_seq[i]);
+        memcpy(&buf[i * 12], &transposed, sizeof(float) * 12);
+    }
+
+    dev_obj->SetVertexShaderConstantF(VS_CONST_REG_MAT_PALETTE, buf, bone_num * 3);
+}
 
 LW_RESULT lwInitUserRenderCtrlVSProc(lwIResourceMgr* mgr)
 {
@@ -163,18 +183,21 @@ LW_RESULT lwxRenderCtrlVSVertexBlend_dx8::BeginSet(lwIRenderCtrlAgent* agent)
                 if (bone_num == 0 || !rtmat)
                     goto __ret;
 
-                // buffer estático: 50 ossos * (3 registros * 4 floats) = 600 floats
-                static float __this_buf[50 * 12];
-                if (bone_num > 50)
-                    bone_num = 50; // evita overflow, mantido simples
-
-                DWORD bi;
-                for (bi = 0; bi < bone_num; ++bi)
+                BOOL skip_palette = FALSE;
+                lwIMeshAgent* mesh_agent = agent->GetMeshAgent();
+                if(mesh_agent)
                 {
-                    lwMatrix44Transpose((lwMatrix44*)&__this_buf[bi * 12], &rtmat[bi]);
+                    lwMesh* mesh = (lwMesh*)mesh_agent->GetMesh();
+                    if(mesh && mesh->HasBoneBuckets())
+                        skip_palette = TRUE;
                 }
 
-                dev_obj->SetVertexShaderConstantF(VS_CONST_REG_MAT_PALETTE, __this_buf, bone_num * 3);
+                if(!skip_palette)
+                {
+                    if(bone_num > LW_MAX_BONE_NUM)
+                        bone_num = LW_MAX_BONE_NUM;
+                    lwUploadBonePalette(dev_obj, rtmat, bone_num);
+                }
                 break;
             }
         }

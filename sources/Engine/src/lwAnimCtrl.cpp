@@ -95,9 +95,9 @@ LW_RESULT lwAnimCtrlBone::_BuildRunTimeBoneMatrix(lwMatrix44* out_buf, float fra
 
         parent_id = _data._base_seq[i].parent_id;
 
-        if(parent_id == LW_INVALID_INDEX)
+        if(parent_id == LW_INVALID_INDEX || parent_id >= _data._bone_num)
         {
-            //lwMatrix44Multiply(mat_run, mat_run, mat);
+            // parent outside the runtime skeleton is treated as a root
         }
         else
         {
@@ -298,7 +298,7 @@ LW_RESULT lwAnimCtrlBone::_UpdateFrameDataBoneDummy()
     for(DWORD i = 0; i < _data._dummy_num; i++)
     {
         dummy_info = &_data._dummy_seq[i];
-        if(dummy_info->parent_bone_id != LW_INVALID_INDEX)
+        if(dummy_info->parent_bone_id != LW_INVALID_INDEX && dummy_info->parent_bone_id < _data._bone_num)
         {
             lwMatrix44Multiply(&_dummy_rtmat_seq[i].mat, &dummy_info->mat, &_rtmat_ptr[dummy_info->parent_bone_id]);
             //_dummy_rtmat_seq[i].mat = _rtmat_ptr[dummy_info->parent_bone_id];

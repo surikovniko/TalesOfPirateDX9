@@ -614,7 +614,40 @@ LW_RESULT lwAnimDataBone::Destroy()
     return LW_RET_OK;
 }
 
-LW_RESULT lwAnimDataBone::Load(FILE* fp, DWORD version)
+static void lwFileSkip(FILE* fp, DWORD bytes)
+{
+    char buf[4096];
+    while(bytes > 0)
+    {
+        DWORD n = bytes > sizeof(buf) ? (DWORD)sizeof(buf) : bytes;
+        if(fread(buf, 1, n, fp) != n)
+            return;
+        bytes -= n;
+    }
+}
+
+static DWORD lwBoneKeyBytes(DWORD key_type, DWORD version, DWORD frame_num, DWORD parent_id)
+{
+    switch(key_type)
+    {
+    case BONE_KEY_TYPE_MAT43:
+        return sizeof(lwMatrix43) * frame_num;
+    case BONE_KEY_TYPE_MAT44:
+        return sizeof(lwMatrix44) * frame_num;
+    case BONE_KEY_TYPE_QUAT:
+        if(version >= EXP_OBJ_VERSION_1_0_0_3)
+            return (sizeof(lwVector3) + sizeof(lwQuaternion)) * frame_num;
+        else
+        {
+            DWORD pos_num = (parent_id == LW_INVALID_INDEX) ? frame_num : 1;
+            return sizeof(lwVector3) * pos_num + sizeof(lwQuaternion) * frame_num;
+        }
+    default:
+        return 0;
+    }
+}
+
+LW_RESULT lwAnimDataBone::Load(FILE* fp, DWORD version, const char* file)
 {
     if(version == EXP_OBJ_VERSION_0_0_0_0)
     {
@@ -629,13 +662,31 @@ LW_RESULT lwAnimDataBone::Load(FILE* fp, DWORD version)
 
     fread(&_header, sizeof(lwBoneInfoHeader), 1, fp);
 
+    DWORD file_bone_num = _bone_num;
+    DWORD keep_bone_num = file_bone_num;
+    if(keep_bone_num > LW_MAX_SKELETON_BONE_NUM)
+        keep_bone_num = LW_MAX_SKELETON_BONE_NUM;
+    _bone_num = keep_bone_num;
+
     _base_seq = LW_NEW(lwBoneBaseInfo[_bone_num]);
     _key_seq = LW_NEW(lwBoneKeyInfo[_bone_num]);
     _invmat_seq = LW_NEW(lwMatrix44[_bone_num]);
     _dummy_seq = LW_NEW(lwBoneDummyInfo[_dummy_num]);
 
     fread(_base_seq, sizeof(lwBoneBaseInfo), _bone_num, fp);
+
+    lwBoneBaseInfo* extra_base = 0;
+    DWORD extra_bone_num = file_bone_num - keep_bone_num;
+    if(extra_bone_num > 0)
+    {
+        extra_base = LW_NEW(lwBoneBaseInfo[extra_bone_num]);
+        fread(extra_base, sizeof(lwBoneBaseInfo), extra_bone_num, fp);
+    }
+
     fread(_invmat_seq, sizeof(lwMatrix44), _bone_num, fp);
+    if(extra_bone_num > 0)
+        lwFileSkip(fp, sizeof(lwMatrix44) * extra_bone_num);
+
     fread(_dummy_seq, sizeof(lwBoneDummyInfo), _dummy_num, fp);
 
     DWORD i, j;
@@ -699,6 +750,33 @@ LW_RESULT lwAnimDataBone::Load(FILE* fp, DWORD version)
         break;
     default:
         assert(0);
+    }
+
+    for(i = 0; i < extra_bone_num; i++)
+    {
+        DWORD parent_id = extra_base ? extra_base[i].parent_id : LW_INVALID_INDEX;
+        lwFileSkip(fp, lwBoneKeyBytes(_key_type, version, _frame_num, parent_id));
+    }
+    LW_SAFE_DELETE_A(extra_base);
+
+    for(i = 0; i < _bone_num; i++)
+    {
+        DWORD parent_id = _base_seq[i].parent_id;
+        if(parent_id != LW_INVALID_INDEX && parent_id >= _bone_num)
+            _base_seq[i].parent_id = LW_INVALID_INDEX;
+    }
+
+    for(i = 0; i < _dummy_num; i++)
+    {
+        DWORD parent_bone_id = _dummy_seq[i].parent_bone_id;
+        if(parent_bone_id != LW_INVALID_INDEX && parent_bone_id >= _bone_num)
+            _dummy_seq[i].parent_bone_id = LW_INVALID_INDEX;
+    }
+
+    if(file_bone_num > LW_MAX_SKELETON_BONE_NUM)
+    {
+        LG("bone", "skeleton %s bone_num %u exceeds %u, clipped\n",
+            file ? file : "?", file_bone_num, (DWORD)LW_MAX_SKELETON_BONE_NUM);
     }
 
     // pose_ctrl
@@ -777,7 +855,7 @@ LW_RESULT lwAnimDataBone::Load(const char* file)
         MessageBox(NULL, buf, "warning", MB_OK);
     }
 
-    if(LW_FAILED(Load(fp, version)))
+    if(LW_FAILED(Load(fp, version, file)))
         goto __ret;
 
     ret = LW_RET_OK;
@@ -1659,6 +1737,87 @@ LW_RESULT lwMeshInfo_Load(lwMeshInfo* info, FILE* fp, DWORD version)
     return LW_RET_OK;
 }
 
+static BOOL lwBlendSlotKept(const lwMeshInfo* info, BYTE slot, DWORD runtime_bone_num)
+{
+    if(slot >= info->bone_index_num || info->bone_index_seq == 0)
+        return FALSE;
+    return info->bone_index_seq[slot] < runtime_bone_num;
+}
+
+static void lwBlendInfo_Strip(lwBlendInfo* blend, const lwMeshInfo* info, DWORD runtime_bone_num)
+{
+    int first = -1;
+    float dropped = 0.0f;
+    BOOL keep[LW_MAX_BLENDWEIGHT_NUM];
+
+    for(int i = 0; i < LW_MAX_BLENDWEIGHT_NUM; i++)
+    {
+        keep[i] = lwBlendSlotKept(info, blend->index[i], runtime_bone_num);
+        if(keep[i])
+        {
+            if(first < 0)
+                first = i;
+        }
+        else
+        {
+            dropped += blend->weight[i];
+        }
+    }
+
+    if(first < 0)
+    {
+        blend->index[0] = 0;
+        blend->weight[0] = 1.0f;
+        for(int i = 1; i < LW_MAX_BLENDWEIGHT_NUM; i++)
+        {
+            blend->index[i] = 0;
+            blend->weight[i] = 0.0f;
+        }
+        return;
+    }
+
+    blend->weight[first] += dropped;
+    BYTE kept_slot = blend->index[first];
+    for(int i = 0; i < LW_MAX_BLENDWEIGHT_NUM; i++)
+    {
+        if(!keep[i])
+        {
+            blend->index[i] = kept_slot;
+            blend->weight[i] = 0.0f;
+        }
+    }
+}
+
+LW_RESULT lwMeshInfo_ClipBonePalette(lwMeshInfo* info, DWORD runtime_bone_num, const char* file)
+{
+    if(info == 0 || info->bone_index_num == 0 || info->bone_index_seq == 0)
+        return LW_RET_OK;
+
+    if(runtime_bone_num > LW_MAX_SKELETON_BONE_NUM)
+        runtime_bone_num = LW_MAX_SKELETON_BONE_NUM;
+
+    DWORD file_bone_index_num = info->bone_index_num;
+    if(info->bone_index_num > LW_MAX_SKELETON_BONE_NUM)
+    {
+        DWORD* kept = LW_NEW(DWORD[LW_MAX_SKELETON_BONE_NUM]);
+        memcpy(kept, info->bone_index_seq, sizeof(DWORD) * LW_MAX_SKELETON_BONE_NUM);
+        LW_DELETE_A(info->bone_index_seq);
+        info->bone_index_seq = kept;
+        info->bone_index_num = LW_MAX_SKELETON_BONE_NUM;
+
+        LG("bone", "mesh %s bone_index_num %u exceeds %u, clipped\n",
+            file ? file : "?", file_bone_index_num, (DWORD)LW_MAX_SKELETON_BONE_NUM);
+    }
+
+    if(info->blend_seq)
+    {
+        for(DWORD v = 0; v < info->vertex_num; v++)
+            lwBlendInfo_Strip(&info->blend_seq[v], info, runtime_bone_num);
+    }
+
+    return LW_RET_OK;
+}
+
 LW_RESULT lwMeshInfo_Save(lwMeshInfo* info, FILE* fp)
 {
     fwrite(&info->header, sizeof(info->header), 1, fp);
@@ -1804,7 +1963,7 @@ lwAnimDataInfo::~lwAnimDataInfo()
     }
 }
 
-LW_RESULT lwAnimDataInfo::Load(FILE* fp, DWORD version)
+LW_RESULT lwAnimDataInfo::Load(FILE* fp, DWORD version, const char* file)
 {
     if(version == EXP_OBJ_VERSION_0_0_0_0)
     {
@@ -1831,7 +1990,7 @@ LW_RESULT lwAnimDataInfo::Load(FILE* fp, DWORD version)
     if(data_bone_size > 0)
     {
         anim_bone = LW_NEW(lwAnimDataBone);
-        anim_bone->Load(fp, version);
+        anim_bone->Load(fp, version, file);
     }
 
     if(data_mat_size > 0)
@@ -2740,7 +2899,7 @@ LW_RESULT lwHelperInfo::_SaveBoundingSphereInfo(FILE* fp) const
 // lwGeomObjInfo
 LW_STD_IMPLEMENTATION(lwGeomObjInfo)
 
-LW_RESULT lwGeomObjInfo::Load(FILE* fp, DWORD version)
+LW_RESULT lwGeomObjInfo::Load(FILE* fp, DWORD version, const char* file)
 {
     fread((lwGeomObjInfoHeader*)&id, sizeof(lwGeomObjInfoHeader), 1, fp);
 
@@ -2776,7 +2935,15 @@ LW_RESULT lwGeomObjInfo::Load(FILE* fp, DWORD version)
     // read animation data
     if(anim_size > 0)
     {
-        anim_data.Load(fp, version);
+        anim_data.Load(fp, version, file);
+    }
+
+    if(mesh_size > 0)
+    {
+        DWORD runtime_bone_num = LW_MAX_SKELETON_BONE_NUM;
+        if(anim_data.anim_bone)
+            runtime_bone_num = anim_data.anim_bone->GetBoneNum();
+        lwMeshInfo_ClipBonePalette(&mesh, runtime_bone_num, file);
     }
 
 
@@ -2853,7 +3020,7 @@ LW_RESULT lwGeomObjInfo::Load(const char* file)
     DWORD version;
     fread(&version, sizeof(version), 1, fp);
 
-    LW_RESULT ret = Load(fp, version);
+    LW_RESULT ret = Load(fp, version, file);
 
     if(fp)
     {
@@ -2934,7 +3101,7 @@ LW_RESULT lwModelObjInfo::Load(const char* file)
                 DWORD old_version;
                 fread(&old_version, sizeof(old_version), 1, fp);
             }
-            geom_obj_seq[geom_obj_num]->Load(fp, version);
+            geom_obj_seq[geom_obj_num]->Load(fp, version, file);
             geom_obj_num += 1;
             break;
         case MODEL_OBJ_TYPE_HELPER:
@@ -3181,7 +3348,7 @@ lwModelNodeInfo::~lwModelNodeInfo()
     }
 }
 
-LW_RESULT lwModelNodeInfo::Load(FILE* fp, DWORD version)
+LW_RESULT lwModelNodeInfo::Load(FILE* fp, DWORD version, const char* file)
 {
     LW_RESULT ret = LW_RET_FAILED;
 
@@ -3190,13 +3357,13 @@ LW_RESULT lwModelNodeInfo::Load(FILE* fp, DWORD version)
     if(_type == NODE_PRIMITIVE)
     {
         _data = LW_NEW(lwGeomObjInfo);
-        if(LW_FAILED(((lwGeomObjInfo*)_data)->Load(fp, version)))
+        if(LW_FAILED(((lwGeomObjInfo*)_data)->Load(fp, version, file)))
             goto __ret;
     }
     else if(_type == NODE_BONECTRL)
     {
         _data = LW_NEW(lwAnimDataBone);
-        if(LW_FAILED(((lwAnimDataBone*)_data)->Load(fp, version)))
+        if(LW_FAILED(((lwAnimDataBone*)_data)->Load(fp, version, file)))
             goto __ret;
     }
     else if(_type == NODE_DUMMY)
@@ -3368,7 +3535,7 @@ LW_RESULT lwModelInfo::Load(const char* file)
         for (DWORD i = 0; i < obj_num; i++)
         {
             node_info = LW_NEW(lwModelNodeInfo);
-            if (LW_FAILED(node_info->Load(fp, _head.version)))
+            if (LW_FAILED(node_info->Load(fp, _head.version, file)))
             {
                 LW_DELETE(node_info);
                 goto __ret;

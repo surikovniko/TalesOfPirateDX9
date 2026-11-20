@@ -518,7 +518,7 @@ public:
     //DWORD GetSubsetType() const { return _subset_type; }
     //void SetSubsetType(DWORD subset_type) { _subset_type = subset_type; }
 
-    LW_RESULT Load(FILE* fp, DWORD version);
+    LW_RESULT Load(FILE* fp, DWORD version, const char* file = 0);
     LW_RESULT Save(FILE* fp) const;
     LW_RESULT Load(const char* file);
     LW_RESULT Save(const char* file) const;
@@ -755,7 +755,7 @@ public:
     lwAnimDataInfo();
     virtual ~lwAnimDataInfo();
 
-    LW_RESULT Load(FILE* fp, DWORD version);
+    LW_RESULT Load(FILE* fp, DWORD version, const char* file = 0);
     LW_RESULT Save(FILE* fp);
 
     LW_RESULT GetDataSize() const;
@@ -863,6 +863,7 @@ LW_RESULT lwMeshInfo_Copy(lwMeshInfo* dst, const lwMeshInfo* src);
 LW_RESULT lwMeshInfo_Load(lwMeshInfo* info, FILE* fp, DWORD version);
 LW_RESULT lwMeshInfo_Save(lwMeshInfo* info, FILE* fp);
 DWORD lwMeshInfo_GetDataSize(lwMeshInfo* info);
+LW_RESULT lwMeshInfo_ClipBonePalette(lwMeshInfo* info, DWORD runtime_bone_num, const char* file);
 
 struct lwGeomObjInfo : public lwIGeomObjInfo
 {
@@ -922,7 +923,7 @@ LW_STD_DECLARATION()
         LW_IF_DELETE_A(mtl_seq);
     }
 
-    LW_RESULT Load(FILE* fp, DWORD version);
+    LW_RESULT Load(FILE* fp, DWORD version, const char* file = 0);
     LW_RESULT Save(FILE* fp);
     LW_RESULT Load(const char* file);
     LW_RESULT Save(const char* file);
@@ -1048,7 +1049,7 @@ public:
     }
     virtual ~lwModelNodeInfo();
 
-    LW_RESULT Load(FILE* fp, DWORD version);
+    LW_RESULT Load(FILE* fp, DWORD version, const char* file = 0);
     LW_RESULT Save(FILE* fp);
 };
 
